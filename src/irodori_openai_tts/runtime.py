@@ -57,8 +57,6 @@ class RuntimeManager:
                         codec_precision=str(self.settings.codec_precision),
                         codec_deterministic_encode=bool(self.settings.codec_deterministic_encode),
                         codec_deterministic_decode=bool(self.settings.codec_deterministic_decode),
-                        compile_model=bool(self.settings.compile_model),
-                        compile_dynamic=bool(self.settings.compile_dynamic),
                     )
                 )
                 _release_cuda_load_cache(runtime)

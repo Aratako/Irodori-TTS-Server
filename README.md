@@ -2,7 +2,9 @@
 
 OpenAI Text-to-Speech API compatible server for [Irodori-TTS](https://github.com/Aratako/Irodori-TTS).
 
-This server targets [Irodori-TTS-v4-Small](https://huggingface.co/Aratako/Irodori-TTS-v4-Small). It supports voice cloning, Voice Design, OpenAI-style response formats, and automatic long text chunking.
+This server targets [Irodori-TTS-v5-Small](https://huggingface.co/Aratako/Irodori-TTS-v5-Small). It supports voice cloning, voice design from a Voice caption, Style captions, inline tags, continuation of existing audio, OpenAI-style response formats, and automatic long text chunking.
+
+Only Irodori-TTS v5 checkpoints are supported. For v4 and earlier checkpoints, use the last server version before v5 support together with the `v4` tag of Irodori-TTS.
 
 Standard requests return one complete audio response. Chunk-level Server-Sent Events are also available for long text.
 
@@ -10,8 +12,10 @@ Standard requests return one complete audio response. Chunk-level Server-Sent Ev
 
 - OpenAI-compatible `POST /v1/audio/speech`
 - Reference voices from files, multiple waveform or latent clips, `voices.json`, or HTTP upload
-- Caption-based Voice Design and Speaker Inversion
-- Up to 120 seconds of combined reference audio with v4 Small
+- Voice design from a Voice caption, Style captions, and Speaker Inversion
+- Inline tags in the input text: free-form `[...]` tags and scoped tags such as `<whisper>...</whisper>`
+- Continuation of existing audio
+- Up to 120 seconds of combined reference audio
 - Response formats: `wav`, `mp3`, `flac`, `opus`, `aac`, `pcm`
 - Automatic long text chunking
 - Per-request dynamic LoRA adapter loading
@@ -21,7 +25,7 @@ Standard requests return one complete audio response. Chunk-level Server-Sent Ev
 
 For local Python:
 
-- Python 3.10
+- Python 3.12 or newer
 - uv
 - FFmpeg for compressed audio formats
 
@@ -56,7 +60,7 @@ After syncing with a backend extra, use `uv run --no-sync ...` for the commands
 below to avoid re-syncing the environment without the selected PyTorch backend
 extra.
 
-By default, the server downloads [`Aratako/Irodori-TTS-v4-Small`](https://huggingface.co/Aratako/Irodori-TTS-v4-Small) and its bundled tokenizer from Hugging Face when the model is first loaded. To use a local checkpoint, set:
+By default, the server downloads [`Aratako/Irodori-TTS-v5-Small`](https://huggingface.co/Aratako/Irodori-TTS-v5-Small) and its bundled tokenizer from Hugging Face when the model is first loaded. To use a local checkpoint, set:
 
 ```bash
 IRODORI_CHECKPOINT=/path/to/model.safetensors
@@ -65,25 +69,26 @@ IRODORI_CHECKPOINT=/path/to/model.safetensors
 `IRODORI_HF_CHECKPOINT` also accepts a checkpoint subfolder inside a Hugging Face repo:
 
 ```bash
-IRODORI_HF_CHECKPOINT=Aratako/Irodori-TTS-v4-Small-Quantized/int8-weight-only
+IRODORI_HF_CHECKPOINT=Aratako/Irodori-TTS-v5-Small-Quantized/int8-weight-only
+IRODORI_MODEL_PRECISION=bf16
 ```
 
-For local v4 checkpoints, keep the exported `tokenizer/` directory next to
+For local checkpoints, keep the exported `tokenizer/` directory next to
 `model.safetensors`, or at the parent level when checkpoints are organized into
-variant subfolders. Older checkpoints without bundled tokenizer assets continue
-to use the tokenizer repository recorded in their checkpoint metadata.
+variant subfolders.
 
 For MeanFlow inference, set:
 
 ```bash
-IRODORI_HF_CHECKPOINT=Aratako/Irodori-TTS-v4.1-Small-MF
+IRODORI_HF_CHECKPOINT=Aratako/Irodori-TTS-v5-Small-MF
 ```
 
 The runtime selects the MeanFlow sampler automatically. Leave
 `IRODORI_DEFAULT_NUM_STEPS` unset to use the model default (RF: 40, MeanFlow: 4).
 If an existing `.env` sets it to `40`, remove or comment out that line to enable
 the model default. Request-level `num_steps` overrides the server default.
-Inference-time CFG and Sway Sampling settings are ignored for MeanFlow checkpoints.
+Inference-time CFG and Sway Sampling settings are ignored for MeanFlow checkpoints,
+and the released MeanFlow model does not accept a Voice caption.
 
 ## Running
 
@@ -199,13 +204,14 @@ with client.audio.speech.with_streaming_response.create(
 
 The SDK method name contains `streaming_response`, but this server still generates a complete response internally.
 
-### Voice Design
+### Captions and Tags
 
-Irodori-TTS-v4-Small supports both pure Voice Design without reference audio and
-caption-controlled voice cloning.
+Irodori-TTS v5 takes two captions. A **Voice caption** describes who speaks and is a
+speaker source of its own; a **Style caption** describes how the text is spoken and
+works with any speaker source. Captions can be written in Japanese or English.
 
-For pure Voice Design, use the built-in `none` voice and describe the desired
-voice and delivery with `irodori.caption`:
+For voice design without reference audio, use the built-in `none` voice and
+describe the voice with `irodori.voice_caption`:
 
 ```bash
 curl http://localhost:8088/v1/audio/speech \
@@ -216,30 +222,62 @@ curl http://localhost:8088/v1/audio/speech \
     "voice": "none",
     "response_format": "wav",
     "irodori": {
-      "caption": "落ち着いた低めの女性の声。丁寧で穏やかな話し方。"
+      "voice_caption": "落ち着いた低めの女性の声。",
+      "style_caption": "丁寧で穏やかな話し方。"
     }
   }' \
   --output voice_design.wav
 ```
 
-For caption-controlled voice cloning, specify both a registered reference voice
-and a caption. The reference supplies the speaker identity while the caption
-guides voice characteristics and delivery:
+A request takes its voice from one source, so a Voice caption cannot be combined
+with a reference voice. When a request has a Voice caption and no `voice`, the
+caption is used instead of `IRODORI_DEFAULT_VOICE`.
+
+To control the delivery of a cloned voice, combine a registered reference voice
+with a Style caption:
 
 ```bash
 curl http://localhost:8088/v1/audio/speech \
   -H "Content-Type: application/json" \
   -d '{
     "model": "irodori-tts",
-    "input": "それでは、元気よく始めましょう！",
+    "input": "[cheerful, animated]それでは、元気よく始めましょう！",
     "voice": "alice",
     "response_format": "wav",
     "irodori": {
-      "caption": "明るく元気で、楽しそうな話し方。"
+      "style_caption": "明るく元気で、楽しそうな話し方。"
     }
   }' \
   --output styled_clone.wav
 ```
+
+Tags are written inside `input`: free-form tags such as `[soft breathy giggle]` or
+`[calm, matter-of-fact]` describe delivery and non-verbal sounds in English, and
+scoped tags (`<whisper>`, `<emphasis>`, `<soft>`, `<fast>`, `<slow>`, `<stress>`,
+`<forceful>`) apply up to their closing tag. Text without any tags tends to be
+read flatly. See the
+[inference and control guide](https://github.com/Aratako/Irodori-TTS/blob/main/docs/inference.md)
+of Irodori-TTS for how to write tags and captions.
+
+### Continuation
+
+To generate the speech that follows existing audio, give the audio and its
+transcript. `input` is only what is spoken next, and the response contains that
+new part only. The path refers to a file visible to the server process:
+
+```json
+{
+  "model": "irodori-tts",
+  "input": "[pause]駅のホームで、彼女は何も言わずに手を振っていました。",
+  "voice": "none",
+  "irodori": {
+    "original_text": "[calm, reflective]あの日のことは、今でもよく覚えています。",
+    "continuation_wav": "voices/previous.wav"
+  }
+}
+```
+
+A continuation request is not split into chunks.
 
 The `none` voice is available when `IRODORI_ALLOW_NO_REF_VOICE=true`, which is
 enabled by default.
@@ -338,6 +376,7 @@ Irodori-specific options:
     "num_steps": 24,
     "cfg_scale_text": 3.0,
     "cfg_scale_speaker": 5.0,
+    "cfg_scale_tag": 5.0,
     "lora_adapter": "/models/adapters/speaker-a",
     "seed": 1234,
     "t_schedule_mode": "sway",
@@ -354,6 +393,9 @@ Common `irodori` options:
 | `seed` | Fixed random seed for reproducible output. |
 | `cfg_scale_text` | Strength of text guidance. |
 | `cfg_scale_speaker` | Strength of speaker/reference-voice guidance. |
+| `cfg_scale_voice` / `cfg_scale_style` | Strength of Voice caption and Style caption guidance. |
+| `cfg_scale_tag` | Strength of the tags written in the text. |
+| `cfg_guidance_mode` | `independent` (every guided input at every step) or `alternating` (one input per step). |
 | `lora_adapter` | PEFT LoRA adapter directory to load dynamically for this request. The adapter is not merged into the base checkpoint. |
 | `t_schedule_mode` | Sampling schedule, usually `linear` or `sway`. |
 | `sway_coeff` | Sway schedule coefficient when using `t_schedule_mode: "sway"`. |
@@ -362,12 +404,16 @@ Common `irodori` options:
 | `first_sentence_chunk_min_chars` | Optional minimum non-space characters used only for splitting the first sentence. |
 | `ref_wav` / `ref_latent` | One reference waveform or precomputed latent path. |
 | `ref_wavs` / `ref_latents` | Ordered arrays of reference paths. The runtime concatenates them and applies the reference-duration limit. Do not combine singular and plural reference fields. |
-| `max_ref_seconds` | Override the reference-duration limit. When omitted, v4 Small uses its checkpoint value of 120 seconds and legacy checkpoints fall back to 30 seconds. |
-| `caption` | Voice/style description for caption-enabled VoiceDesign checkpoints. Ignored by checkpoints without caption conditioning. |
-| `cfg_scale_caption` | Strength of caption guidance. |
-| `max_caption_len` | Optional maximum caption token length. |
+| `max_ref_seconds` | Override the reference-duration limit. When omitted, the checkpoint value is used (120 seconds for v5 Small). |
+| `voice_caption` | Description of the speaker. A speaker source of its own: not combined with a reference voice. |
+| `style_caption` | Description of the delivery. Works with any speaker source. |
+| `original_text` / `continuation_wav` | Transcript and audio of existing speech to continue; `continuation_latent` takes a precomputed latent instead of the audio. |
+| `max_seconds` | Upper bound of the generated length. When omitted, the checkpoint limit is used (60 seconds for v5 Small). |
+| `max_voice_len` / `max_style_len` | Optional maximum caption token lengths. |
 
-Dynamic LoRA loading is per runtime process. The first request for an adapter loads it into memory; later requests for the same adapter reuse the cached adapter. To run the base model after an adapter has been loaded, omit `lora_adapter` or set it to `null`, `"none"`, or `"base"`. Dynamic LoRA is not compatible with `IRODORI_COMPILE_MODEL=true`.
+Options of earlier versions that v5 no longer has (`caption`, `cfg_scale_caption`, `max_caption_len`, `cfg_scale`, and the `joint` guidance mode) are rejected with an error that names the replacement.
+
+Dynamic LoRA loading is per runtime process. The first request for an adapter loads it into memory; later requests for the same adapter reuse the cached adapter. To run the base model after an adapter has been loaded, omit `lora_adapter` or set it to `null`, `"none"`, or `"base"`.
 
 ### Voice Management
 
@@ -472,7 +518,7 @@ curl http://localhost:8088/v1/audio/voices \
 
 ## Long Reference Audio
 
-Irodori-TTS-v4-Small accepts up to 120 seconds of combined reference audio. Pass
+Irodori-TTS-v5-Small accepts up to 120 seconds of combined reference audio. Pass
 multiple clips in input order with `irodori.ref_wavs`. These paths refer to files
 visible to the server process, or to the container when running with Docker:
 
@@ -491,7 +537,7 @@ visible to the server process, or to the container when running with Docker:
 ```
 
 The clips are encoded separately, concatenated in the supplied order, and cut at
-the checkpoint-specific reference limit. v4 Small was trained using concatenated
+the checkpoint-specific reference limit. The model was trained using concatenated
 short clips, so multiple representative clips from the same speaker are the
 recommended way to use the extended context. A single long recording is accepted,
 but its behavior is less established because it does not match the primary
@@ -500,8 +546,7 @@ training construction.
 `ref_latents` provides the equivalent ordered input for precomputed latent files.
 Do not mix waveform and latent references, or singular and plural forms in the
 same request. Set `irodori.max_ref_seconds` only when an explicit override is
-needed; omitting it uses checkpoint metadata and preserves the 30-second fallback
-for older checkpoints.
+needed; omitting it uses the limit stored in the checkpoint.
 
 ## Long Text Chunking
 
@@ -511,6 +556,13 @@ When enabled, the server splits text only when both conditions are met:
 
 - the current chunk has at least `chunk_min_chars` non-space characters
 - the current character is punctuation or a line break
+
+Tags are handled as follows: the text is not split inside a free-form `[...]` tag,
+a scoped tag that is open where the text is split is closed at the end of the
+chunk and opened again in the next one, and tags do not count towards
+`chunk_min_chars`. Each chunk is synthesized on its own, so a delivery tag at the
+beginning of the text does not carry over to later chunks; repeat it where needed,
+or disable chunking (a single generation covers up to 60 seconds).
 
 Set `irodori.first_sentence_chunk_min_chars` to use a smaller threshold only
 for the first sentence. Later sentences keep the normal `chunk_min_chars`
@@ -530,13 +582,13 @@ Per-request override:
   "response_format": "wav",
   "irodori": {
     "chunking_enabled": true,
-    "chunk_min_chars": 80,
+    "chunk_min_chars": 150,
     "first_sentence_chunk_min_chars": 1
   }
 }
 ```
 
-If `irodori.seconds` is set, chunking is skipped because that fixed duration applies to the whole request.
+If `irodori.seconds` is set, chunking is skipped because that fixed duration applies to the whole request. Continuation requests are not chunked either.
 
 ## Request Queue
 
@@ -575,15 +627,13 @@ All environment variables use the `IRODORI_` prefix. Request fields override the
 | `IRODORI_TTS_BACKEND` | `cu128` | Docker build backend: `cu128`, `rocm`, or `cpu`. |
 | `IRODORI_API_KEY` | unset | Optional bearer token. |
 | `IRODORI_MODEL_NAME` | `irodori-tts` | Model ID used in requests. |
-| `IRODORI_HF_CHECKPOINT` | `Aratako/Irodori-TTS-v4-Small` | Hugging Face repo or `repo/subfolder` containing `model.safetensors` and optional bundled tokenizer assets. |
+| `IRODORI_HF_CHECKPOINT` | `Aratako/Irodori-TTS-v5-Small` | Hugging Face repo or `repo/subfolder` containing `model.safetensors` and optional bundled tokenizer assets. |
 | `IRODORI_CHECKPOINT` | unset | Local checkpoint path. Takes precedence over `IRODORI_HF_CHECKPOINT`; keep a bundled `tokenizer/` beside the checkpoint or above its variant subfolder. |
 | `IRODORI_CODEC_REPO` | `Aratako/Semantic-DACVAE-Japanese-32dim` | DACVAE codec repo or path. |
 | `IRODORI_MODEL_DEVICE` | `auto` | `auto`, `cuda`, `mps`, or `cpu`. |
 | `IRODORI_CODEC_DEVICE` | `auto` | `auto`, `cuda`, `mps`, or `cpu`. |
 | `IRODORI_MODEL_PRECISION` | `fp32` | `fp32` or `bf16`. |
 | `IRODORI_CODEC_PRECISION` | `fp32` | `fp32` or `bf16`. |
-| `IRODORI_COMPILE_MODEL` | `false` | Enable `torch.compile` for core inference methods. Keep disabled when using dynamic LoRA adapters. |
-| `IRODORI_COMPILE_DYNAMIC` | `false` | Use `dynamic=True` for `torch.compile`. |
 | `IRODORI_PRELOAD` | `false` | Load the model during startup. |
 | `IRODORI_MODEL_LOAD_TIMEOUT` | `300` | Seconds to wait for model loading. |
 | `IRODORI_MAX_CONCURRENT_SYNTHESIS` | `1` | Maximum simultaneous synthesis jobs. |
@@ -602,10 +652,14 @@ All environment variables use the `IRODORI_` prefix. Request fields override the
 | `IRODORI_DEFAULT_DURATION_SCALE` | `1.0` | Default duration scale. |
 | `IRODORI_DEFAULT_CFG_SCALE_TEXT` | `3.0` | Default text CFG scale. |
 | `IRODORI_DEFAULT_CFG_SCALE_SPEAKER` | `5.0` | Default speaker CFG scale. |
-| `IRODORI_DEFAULT_CFG_GUIDANCE_MODE` | `independent` | Default CFG guidance mode. |
-| `IRODORI_DEFAULT_MAX_REF_SECONDS` | unset | Reference-duration override. Unset uses checkpoint metadata; v4 Small uses 120 seconds and legacy checkpoints fall back to 30 seconds. |
+| `IRODORI_DEFAULT_CFG_SCALE_VOICE` | `3.0` | Default Voice caption CFG scale. |
+| `IRODORI_DEFAULT_CFG_SCALE_STYLE` | `5.0` | Default Style caption CFG scale. |
+| `IRODORI_DEFAULT_CFG_SCALE_TAG` | `5.0` | Default CFG scale of the tags in the text. |
+| `IRODORI_DEFAULT_CFG_GUIDANCE_MODE` | `independent` | Default CFG guidance mode: `independent` or `alternating`. |
+| `IRODORI_DEFAULT_MAX_SECONDS` | unset | Upper bound of the generated length. Unset uses the checkpoint limit (60 seconds for v5 Small). |
+| `IRODORI_DEFAULT_MAX_REF_SECONDS` | unset | Reference-duration override. Unset uses the checkpoint value (120 seconds for v5 Small). |
 | `IRODORI_DEFAULT_CHUNKING_ENABLED` | `true` | Enable punctuation-aware chunking by default. |
-| `IRODORI_DEFAULT_CHUNK_MIN_CHARS` | `80` | Minimum non-space characters before a split point is used. |
+| `IRODORI_DEFAULT_CHUNK_MIN_CHARS` | `150` | Minimum non-space characters before a split point is used. |
 | `IRODORI_DEFAULT_FIRST_SENTENCE_CHUNK_MIN_CHARS` | unset | Minimum non-space characters before the first sentence split point is used. Unset keeps normal `chunk_min_chars` behavior. |
 
 ## Development
@@ -634,5 +688,5 @@ This server code is released under the MIT License. See [LICENSE](LICENSE).
 
 Model weights and codec assets are distributed separately. Check the Hugging Face model cards for their licenses and usage terms:
 
-- [Aratako/Irodori-TTS-v4-Small](https://huggingface.co/Aratako/Irodori-TTS-v4-Small)
+- [Aratako/Irodori-TTS-v5-Small](https://huggingface.co/Aratako/Irodori-TTS-v5-Small)
 - [Aratako/Semantic-DACVAE-Japanese-32dim](https://huggingface.co/Aratako/Semantic-DACVAE-Japanese-32dim)

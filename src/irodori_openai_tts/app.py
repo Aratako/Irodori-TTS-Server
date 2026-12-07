@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import logging
+import re
 import threading
 import time
 from collections.abc import AsyncIterator, Mapping
@@ -20,6 +21,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from irodori_tts.inference_runtime import SamplingRequest, SamplingResult
+from irodori_tts.text_normalization import SCOPED_ANNOTATION_TAGS
 
 from .audio import CONTENT_TYPES, encode_audio, normalize_response_format
 from .batching import QueueTimeoutError, SynthesisBatcher
@@ -29,6 +31,19 @@ from .voices import VoiceRegistry, VoiceSpec
 
 logger = logging.getLogger(__name__)
 CHUNK_BOUNDARIES = frozenset("。、，,．.!！?？\n\r")
+# An opening or closing scoped tag of Irodori-TTS v5, such as <whisper> or </whisper>.
+SCOPED_TAG_PATTERN = re.compile("<(/?)(" + "|".join(SCOPED_ANNOTATION_TAGS) + ")>")
+# A free-form tag such as [soft breathy giggle].
+FREE_FORM_TAG_PATTERN = re.compile(r"\[[^\[\]]*\]")
+EMPTY_SCOPE_PATTERN = re.compile("<(" + "|".join(SCOPED_ANNOTATION_TAGS) + r")>\s*</\1>")
+# Options of earlier versions and what replaces them. A request that still sends one is
+# rejected rather than silently ignored.
+REMOVED_OPTIONS = {
+    "caption": "voice_caption (who speaks) and style_caption (how it is spoken)",
+    "cfg_scale_caption": "cfg_scale_voice and cfg_scale_style",
+    "max_caption_len": "max_voice_len and max_style_len",
+    "cfg_scale": "the per-condition cfg_scale_* options",
+}
 _synthesis_semaphore: asyncio.Semaphore | None = None
 _synthesis_semaphore_limit: int | None = None
 _synthesis_batcher: SynthesisBatcher | None = None
@@ -40,13 +55,17 @@ _synthesis_since_empty_cache = 0
 class IrodoriOptions(BaseModel):
     model_config = ConfigDict(extra="allow")
 
-    caption: str | None = None
+    voice_caption: str | None = None
+    style_caption: str | None = None
     ref_wav: str | None = None
     ref_wavs: list[str] | None = None
     ref_latent: str | None = None
     ref_latents: list[str] | None = None
     ref_embed: str | None = None
     no_ref: bool | None = None
+    original_text: str | None = None
+    continuation_wav: str | None = None
+    continuation_latent: str | None = None
     seconds: float | None = None
     duration_scale: float | None = None
     min_seconds: float | None = None
@@ -60,12 +79,16 @@ class IrodoriOptions(BaseModel):
     num_candidates: int | None = None
     decode_mode: Literal["sequential", "batch"] | None = None
     cfg_scale_text: float | None = None
-    cfg_scale_caption: float | None = None
     cfg_scale_speaker: float | None = None
-    cfg_guidance_mode: Literal["independent", "joint", "alternating"] | None = None
-    cfg_scale: float | None = None
+    cfg_scale_voice: float | None = None
+    cfg_scale_style: float | None = None
+    cfg_scale_tag: float | None = None
+    cfg_guidance_mode: Literal["independent", "alternating"] | None = None
     cfg_min_t: float | None = None
     cfg_max_t: float | None = None
+    cfg_min_t_voice: float | None = None
+    cfg_min_t_style: float | None = None
+    cfg_min_t_tag: float | None = None
     truncation_factor: float | None = None
     rescale_k: float | None = None
     rescale_sigma: float | None = None
@@ -73,13 +96,15 @@ class IrodoriOptions(BaseModel):
     speaker_kv_scale: float | None = None
     speaker_kv_min_t: float | None = None
     speaker_kv_max_layers: int | None = None
+    speaker_uncond_mode: Literal["mask", "noise"] | None = None
     seed: int | None = None
     trim_tail: bool | None = None
     tail_window_size: int | None = None
     tail_std_threshold: float | None = None
     tail_mean_threshold: float | None = None
     max_text_len: int | None = None
-    max_caption_len: int | None = None
+    max_voice_len: int | None = None
+    max_style_len: int | None = None
     lora_adapter: str | None = None
     chunking_enabled: bool | None = None
     chunk_min_chars: int | None = None
@@ -177,8 +202,6 @@ def health() -> dict[str, Any]:
             "codec_device": settings.codec_device,
             "model_precision": settings.model_precision,
             "codec_precision": settings.codec_precision,
-            "compile_model": settings.compile_model,
-            "compile_dynamic": settings.compile_dynamic,
         },
         "runtime": {
             "preload": settings.preload,
@@ -365,10 +388,6 @@ async def create_speech(payload: SpeechRequest) -> Response:
         result = await _synthesize_chunks(runtime, sampling_request, chunks)
     except (FileNotFoundError, ValueError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except RuntimeError as exc:
-        if "Dynamic LoRA loading is not compatible" in str(exc):
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        raise
     finally:
         if synthesis_semaphore is not None:
             _release_synthesis_slot(synthesis_semaphore)
@@ -421,6 +440,13 @@ def _validate_speech_payload(payload: SpeechRequest) -> None:
         )
     if not payload.input.strip():
         raise HTTPException(status_code=400, detail="input must contain non-whitespace text.")
+    sent = (payload.model_extra or {}, payload.irodori.model_extra or {})
+    for name, replacement in REMOVED_OPTIONS.items():
+        if any(options.get(name) is not None for options in sent):
+            raise HTTPException(
+                status_code=400,
+                detail=f"{name} is not supported by Irodori-TTS v5. Use {replacement}.",
+            )
 
 
 def _resolve_voice(payload: SpeechRequest) -> VoiceSpec:
@@ -444,14 +470,19 @@ def _resolve_voice(payload: SpeechRequest) -> VoiceSpec:
     if explicit_no_ref is None:
         explicit_no_ref = _extra(payload, "no_ref")
 
-    if (
+    has_explicit_reference = (
         explicit_ref_wav is not None
         or explicit_ref_wavs is not None
         or explicit_ref_latent is not None
         or explicit_ref_latents is not None
         or explicit_ref_embed is not None
-        or explicit_no_ref
-    ):
+    )
+    if explicit_no_ref and has_explicit_reference:
+        raise HTTPException(
+            status_code=400,
+            detail="no_ref cannot be combined with a reference input.",
+        )
+    if has_explicit_reference or explicit_no_ref:
         return VoiceSpec(
             voice_id="request",
             ref_wav=None if explicit_ref_wav is None else str(explicit_ref_wav),
@@ -461,10 +492,23 @@ def _resolve_voice(payload: SpeechRequest) -> VoiceSpec:
             ref_embed=None if explicit_ref_embed is None else str(explicit_ref_embed),
             no_ref=bool(explicit_no_ref),
         )
+    voice_caption = _coalesce(options.voice_caption, _extra(payload, "voice_caption"))
+    if payload.voice is None and voice_caption is not None and str(voice_caption).strip():
+        # A voice caption is a speaker source of its own: without a requested voice it
+        # replaces the default voice instead of conflicting with it.
+        return VoiceSpec(voice_id="request", no_ref=True)
     try:
-        return voice_registry.resolve(payload.voice)
+        voice = voice_registry.resolve(payload.voice)
     except KeyError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if voice.no_ref and any(
+        (voice.ref_wav, voice.ref_wavs, voice.ref_latent, voice.ref_latents, voice.ref_embed)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Voice {voice.voice_id!r} combines no_ref with a reference input.",
+        )
+    return voice
 
 
 def _audio_duration_seconds(audio: Any, sample_rate: int) -> float:
@@ -552,7 +596,7 @@ async def _acquire_synthesis_slot() -> asyncio.Semaphore:
         semaphore = _get_synthesis_semaphore()
         await asyncio.wait_for(semaphore.acquire(), timeout=timeout)
         return semaphore
-    except asyncio.TimeoutError as exc:
+    except TimeoutError as exc:
         raise _synthesis_queue_full_error() from exc
 
 
@@ -610,6 +654,9 @@ def _speech_chunks(payload: SpeechRequest, sampling_request: SamplingRequest) ->
     if sampling_request.seconds is not None:
         logger.info("speech chunking skipped: explicit seconds is set")
         return [payload.input]
+    if sampling_request.continuation_wav or sampling_request.continuation_latent:
+        logger.info("speech chunking skipped: the request continues existing audio")
+        return [payload.input]
 
     min_chars = _as_int(
         _coalesce(
@@ -657,16 +704,63 @@ def _split_text_for_speech(
     min_chars: int,
     first_sentence_min_chars: int | None = None,
 ) -> list[str]:
+    """Split ``text`` at punctuation into chunks of at least ``min_chars`` characters.
+
+    Tags do not count as characters. A free-form ``[...]`` tag is never split (its
+    description may contain commas). A scoped tag that is open where the text is split is
+    closed at the end of the chunk and opened again at the start of the next one, so each
+    chunk is well formed on its own.
+    """
+    # Characters of the tags themselves, which are not spoken.
+    is_tag = [False] * len(text)
+    in_free_form_tag = [False] * len(text)
+    for match in FREE_FORM_TAG_PATTERN.finditer(text):
+        for position in range(match.start(), match.end()):
+            is_tag[position] = in_free_form_tag[position] = True
+    # Scoped tag starting at a position: (is closing, name).
+    scoped_tags: dict[int, tuple[bool, str]] = {}
+    for match in SCOPED_TAG_PATTERN.finditer(text):
+        if in_free_form_tag[match.start()]:
+            continue
+        scoped_tags[match.start()] = (bool(match.group(1)), match.group(2))
+        for position in range(match.start(), match.end()):
+            is_tag[position] = True
+
     chunks: list[str] = []
     current: list[str] = []
     current_chars = 0
     use_first_sentence_min = first_sentence_min_chars is not None
+    # Scoped tags that are open at the current position, outermost first.
+    open_scopes: list[str] = []
 
-    for char in text:
+    def close_chunk() -> None:
+        nonlocal current, current_chars
+        chunk = "".join(current).strip()
+        chunk += "".join(f"</{name}>" for name in reversed(open_scopes))
+        # A scope that was closed right after a split leaves an empty pair behind.
+        while (stripped := EMPTY_SCOPE_PATTERN.sub("", chunk)) != chunk:
+            chunk = stripped
+        if chunk and current_chars == 0 and chunks:
+            # Tags without any text after them (such as a final non-verbal sound) belong
+            # to the text before them.
+            chunks[-1] += chunk
+        elif chunk:
+            chunks.append(chunk)
+        current = [f"<{name}>" for name in open_scopes]
+        current_chars = 0
+
+    for index, char in enumerate(text):
+        if index in scoped_tags:
+            closing, name = scoped_tags[index]
+            if not closing:
+                open_scopes.append(name)
+            elif name in open_scopes:
+                # Closes the innermost scope of that name and any scope left open inside.
+                del open_scopes[len(open_scopes) - 1 - open_scopes[::-1].index(name) :]
         current.append(char)
-        if not char.isspace():
+        if not char.isspace() and not is_tag[index]:
             current_chars += 1
-        if char not in CHUNK_BOUNDARIES:
+        if char not in CHUNK_BOUNDARIES or is_tag[index]:
             continue
 
         current_min_chars = min_chars
@@ -675,15 +769,9 @@ def _split_text_for_speech(
             current_min_chars = first_sentence_min_chars
 
         if current_chars >= current_min_chars:
-            chunk = "".join(current).strip()
-            if chunk:
-                chunks.append(chunk)
-            current = []
-            current_chars = 0
+            close_chunk()
 
-    tail = "".join(current).strip()
-    if tail:
-        chunks.append(tail)
+    close_chunk()
     return chunks or [text]
 
 
@@ -823,12 +911,7 @@ def _stream_speech_response(
             yield _sse_error_event(str(exc), code="invalid_request")
             return
         except RuntimeError as exc:
-            error_type = (
-                "invalid_request_error"
-                if "Dynamic LoRA loading is not compatible" in str(exc)
-                else "server_error"
-            )
-            yield _sse_error_event(str(exc), error_type=error_type, code="stream_error")
+            yield _sse_error_event(str(exc), error_type="server_error", code="stream_error")
             return
         else:
             logger.info(
@@ -919,16 +1002,31 @@ def _build_sampling_request(payload: SpeechRequest, voice: VoiceSpec) -> Samplin
 
     return SamplingRequest(
         text=payload.input,
-        caption=_as_optional_str(
-            _coalesce(opts.caption, _extra(payload, "caption"), None),
-            "caption",
+        voice_caption=_as_optional_str(
+            _coalesce(opts.voice_caption, _extra(payload, "voice_caption"), None),
+            "voice_caption",
+        ),
+        style_caption=_as_optional_str(
+            _coalesce(opts.style_caption, _extra(payload, "style_caption"), None),
+            "style_caption",
+        ),
+        original_text=_as_optional_str(
+            _coalesce(opts.original_text, _extra(payload, "original_text"), None),
+            "original_text",
+        ),
+        continuation_wav=_as_optional_str(
+            _coalesce(opts.continuation_wav, _extra(payload, "continuation_wav"), None),
+            "continuation_wav",
+        ),
+        continuation_latent=_as_optional_str(
+            _coalesce(opts.continuation_latent, _extra(payload, "continuation_latent"), None),
+            "continuation_latent",
         ),
         ref_wav=voice.ref_wav,
         ref_wavs=None if voice.ref_wavs is None else list(voice.ref_wavs),
         ref_latent=voice.ref_latent,
         ref_latents=None if voice.ref_latents is None else list(voice.ref_latents),
         ref_embed=voice.ref_embed,
-        no_ref=bool(voice.no_ref),
         ref_normalize_db=_as_optional_float(
             _explicit_option(
                 payload,
@@ -965,10 +1063,8 @@ def _build_sampling_request(payload: SpeechRequest, voice: VoiceSpec) -> Samplin
             ),
             "min_seconds",
         ),
-        max_seconds=_as_float(
-            _coalesce(
-                opts.max_seconds, _extra(payload, "max_seconds"), settings.default_max_seconds
-            ),
+        max_seconds=_as_optional_float(
+            _explicit_option(payload, "max_seconds", settings.default_max_seconds),
             "max_seconds",
         ),
         max_ref_seconds=_as_optional_float(
@@ -983,9 +1079,13 @@ def _build_sampling_request(payload: SpeechRequest, voice: VoiceSpec) -> Samplin
             _coalesce(opts.max_text_len, _extra(payload, "max_text_len"), None),
             "max_text_len",
         ),
-        max_caption_len=_as_optional_int(
-            _coalesce(opts.max_caption_len, _extra(payload, "max_caption_len"), None),
-            "max_caption_len",
+        max_voice_len=_as_optional_int(
+            _coalesce(opts.max_voice_len, _extra(payload, "max_voice_len"), None),
+            "max_voice_len",
+        ),
+        max_style_len=_as_optional_int(
+            _coalesce(opts.max_style_len, _extra(payload, "max_style_len"), None),
+            "max_style_len",
         ),
         num_steps=_as_optional_int(
             _coalesce(opts.num_steps, _extra(payload, "num_steps"), settings.default_num_steps),
@@ -999,14 +1099,6 @@ def _build_sampling_request(payload: SpeechRequest, voice: VoiceSpec) -> Samplin
             ),
             "cfg_scale_text",
         ),
-        cfg_scale_caption=_as_float(
-            _coalesce(
-                opts.cfg_scale_caption,
-                _extra(payload, "cfg_scale_caption"),
-                settings.default_cfg_scale_text,
-            ),
-            "cfg_scale_caption",
-        ),
         cfg_scale_speaker=_as_float(
             _coalesce(
                 opts.cfg_scale_speaker,
@@ -1015,16 +1107,36 @@ def _build_sampling_request(payload: SpeechRequest, voice: VoiceSpec) -> Samplin
             ),
             "cfg_scale_speaker",
         ),
+        cfg_scale_voice=_as_float(
+            _coalesce(
+                opts.cfg_scale_voice,
+                _extra(payload, "cfg_scale_voice"),
+                settings.default_cfg_scale_voice,
+            ),
+            "cfg_scale_voice",
+        ),
+        cfg_scale_style=_as_float(
+            _coalesce(
+                opts.cfg_scale_style,
+                _extra(payload, "cfg_scale_style"),
+                settings.default_cfg_scale_style,
+            ),
+            "cfg_scale_style",
+        ),
+        cfg_scale_tag=_as_float(
+            _coalesce(
+                opts.cfg_scale_tag,
+                _extra(payload, "cfg_scale_tag"),
+                settings.default_cfg_scale_tag,
+            ),
+            "cfg_scale_tag",
+        ),
         cfg_guidance_mode=str(
             _coalesce(
                 opts.cfg_guidance_mode,
                 _extra(payload, "cfg_guidance_mode"),
                 settings.default_cfg_guidance_mode,
             )
-        ),
-        cfg_scale=_as_optional_float(
-            _coalesce(opts.cfg_scale, _extra(payload, "cfg_scale"), None),
-            "cfg_scale",
         ),
         cfg_min_t=_as_float(
             _coalesce(opts.cfg_min_t, _extra(payload, "cfg_min_t"), settings.default_cfg_min_t),
@@ -1033,6 +1145,17 @@ def _build_sampling_request(payload: SpeechRequest, voice: VoiceSpec) -> Samplin
         cfg_max_t=_as_float(
             _coalesce(opts.cfg_max_t, _extra(payload, "cfg_max_t"), settings.default_cfg_max_t),
             "cfg_max_t",
+        ),
+        **{
+            name: _as_float(value, name)
+            for name in ("cfg_min_t_voice", "cfg_min_t_style", "cfg_min_t_tag")
+            if (value := _coalesce(getattr(opts, name), _extra(payload, name))) is not None
+        },
+        **(
+            {}
+            if (mode := _coalesce(opts.speaker_uncond_mode, _extra(payload, "speaker_uncond_mode")))
+            is None
+            else {"speaker_uncond_mode": str(mode)}
         ),
         truncation_factor=_as_optional_float(
             _coalesce(opts.truncation_factor, _extra(payload, "truncation_factor"), None),
@@ -1118,7 +1241,7 @@ def _build_sampling_request(payload: SpeechRequest, voice: VoiceSpec) -> Samplin
 def _validate_sampling_request(request: SamplingRequest) -> None:
     if request.duration_scale <= 0:
         raise HTTPException(status_code=400, detail="duration_scale must be greater than 0.")
-    if request.max_seconds < request.min_seconds:
+    if request.max_seconds is not None and request.max_seconds < request.min_seconds:
         raise HTTPException(
             status_code=400, detail="max_seconds must be greater than or equal to min_seconds."
         )
@@ -1135,12 +1258,6 @@ def _validate_sampling_request(request: SamplingRequest) -> None:
         raise HTTPException(
             status_code=400,
             detail="Waveform and latent references cannot be combined.",
-        )
-    has_reference = has_wav or has_latent or request.ref_embed is not None
-    if request.no_ref and has_reference:
-        raise HTTPException(
-            status_code=400,
-            detail="no_ref cannot be combined with a reference input.",
         )
     if request.ref_embed is not None and (has_wav or has_latent):
         raise HTTPException(

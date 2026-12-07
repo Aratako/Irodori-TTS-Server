@@ -81,7 +81,7 @@ class SynthesisBatcher:
             self._worker = asyncio.create_task(self._work())
         try:
             await asyncio.wait_for(item.started.wait(), queue_timeout)
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             if item in self._pending:
                 self._pending.remove(item)
                 raise QueueTimeoutError from exc
@@ -134,6 +134,6 @@ class SynthesisBatcher:
             self._arrived.clear()
             try:
                 await asyncio.wait_for(self._arrived.wait(), remaining)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass
         return []
