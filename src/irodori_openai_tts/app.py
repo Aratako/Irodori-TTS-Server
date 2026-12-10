@@ -420,6 +420,51 @@ async def create_speech(payload: SpeechRequest) -> Response:
     )
 
 
+@app.post("/v1/audio/speech/duration", dependencies=[Depends(require_auth)])
+async def predict_speech_duration(payload: SpeechRequest) -> dict[str, Any]:
+    """The length that the same request to ``/v1/audio/speech`` would generate.
+
+    Only the Duration Predictor runs, once per text chunk; nothing is generated. The
+    audio of a synthesis can be shorter when its trailing silence is trimmed.
+    """
+    _validate_speech_payload(payload)
+    voice = _resolve_voice(payload)
+    try:
+        sampling_request = _build_sampling_request(payload, voice)
+        _validate_sampling_request(sampling_request)
+        chunks = _speech_chunks(payload, sampling_request)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
+        runtime = await _run_blocking(runtime_manager.get)
+    except RuntimeLoadTimeoutError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    try:
+        chunk_seconds = await _run_blocking(
+            _predict_chunk_seconds, runtime, sampling_request, chunks
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {
+        "object": "audio.speech.duration",
+        "seconds": round(sum(chunk_seconds), 3),
+        "chunks": [
+            {"text": chunk, "seconds": round(seconds, 3)}
+            for chunk, seconds in zip(chunks, chunk_seconds, strict=True)
+        ],
+    }
+
+
+def _predict_chunk_seconds(
+    runtime: Any, sampling_request: SamplingRequest, chunks: list[str]
+) -> list[float]:
+    return [
+        float(runtime.predict_seconds(replace(sampling_request, text=chunk), log_fn=None))
+        for chunk in chunks
+    ]
+
+
 def _stream_format_is_sse(stream_format: str | None) -> bool:
     if stream_format is None:
         return False

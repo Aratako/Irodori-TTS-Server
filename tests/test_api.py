@@ -23,6 +23,13 @@ class FakeRuntime:
         self.texts: list[str] = []
         self.thread_ids: list[int] = []
         self.batch_sizes: list[int] = []
+        self.predicted_texts: list[str] = []
+
+    def predict_seconds(self, req, *, log_fn=None):
+        self.predicted_texts.append(req.text)
+        if self.exc is not None:
+            raise self.exc
+        return len(req.text) / 10
 
     def synthesize_batch(self, reqs, *, log_fn=None):
         self.batch_sizes.append(len(reqs))
@@ -606,6 +613,76 @@ def test_speech_continuation_reaches_the_request_and_is_not_chunked(monkeypatch)
     assert runtime.texts == [text]
     assert runtime.requests[0].original_text == "前の文です。"
     assert runtime.requests[0].continuation_wav == "/audio/previous.wav"
+
+
+def _duration(monkeypatch, body: dict, runtime: FakeRuntime | None = None):
+    runtime = runtime or FakeRuntime()
+    monkeypatch.setattr(main, "runtime_manager", FakeRuntimeManager(runtime=runtime))
+    response = TestClient(main.app).post(
+        "/v1/audio/speech/duration",
+        json={"model": "irodori-tts", "input": "こんにちは。", "voice": "none", **body},
+    )
+    return response, runtime
+
+
+def test_duration_predicts_each_chunk_with_the_request_options_and_generates_nothing(monkeypatch):
+    first, second = "一つ目の文です。", "二つ目の文です。"
+
+    response, runtime = _duration(
+        monkeypatch,
+        {
+            "input": first + second,
+            "irodori": {"chunk_min_chars": 1, "style_caption": "明るく", "duration_scale": 1.1},
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "object": "audio.speech.duration",
+        "seconds": 1.6,
+        "chunks": [{"text": first, "seconds": 0.8}, {"text": second, "seconds": 0.8}],
+    }
+    assert runtime.predicted_texts == [first, second]
+    assert runtime.requests == []
+
+
+def test_duration_of_a_continuation_is_one_prediction_of_the_new_text(monkeypatch):
+    text = "一つ目の文です。二つ目の文です。"
+
+    response, runtime = _duration(
+        monkeypatch,
+        {
+            "input": text,
+            "irodori": {
+                "original_text": "前の文です。",
+                "continuation_wav": "/audio/previous.wav",
+                "chunk_min_chars": 1,
+            },
+        },
+    )
+
+    assert response.status_code == 200
+    assert [chunk["text"] for chunk in response.json()["chunks"]] == [text]
+    assert runtime.predicted_texts == [text]
+
+
+def test_duration_reports_request_errors_and_a_loading_model(monkeypatch):
+    response, runtime = _duration(monkeypatch, {"irodori": {"duration_scale": 0}})
+    assert response.status_code == 400
+    assert runtime.predicted_texts == []
+
+    response, _ = _duration(monkeypatch, {}, runtime=FakeRuntime(exc=ValueError("text too long")))
+    assert response.status_code == 400
+    assert "text too long" in response.json()["error"]["message"]
+
+    monkeypatch.setattr(
+        main, "runtime_manager", FakeRuntimeManager(exc=RuntimeLoadTimeoutError("loading"))
+    )
+    response = TestClient(main.app).post(
+        "/v1/audio/speech/duration",
+        json={"model": "irodori-tts", "input": "こんにちは。", "voice": "none"},
+    )
+    assert response.status_code == 503
 
 
 def test_chunking_keeps_free_form_tags_whole_and_rebalances_scoped_tags():

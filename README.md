@@ -18,6 +18,7 @@ Standard requests return one complete audio response. Chunk-level Server-Sent Ev
 - Up to 120 seconds of combined reference audio
 - Response formats: `wav`, `mp3`, `flac`, `opus`, `aac`, `pcm`
 - Automatic long text chunking
+- Length prediction without generating (`POST /v1/audio/speech/duration`)
 - Per-request dynamic LoRA adapter loading
 - Optional bearer token auth
 
@@ -414,6 +415,40 @@ Common `irodori` options:
 Options of earlier versions that v5 no longer has (`caption`, `cfg_scale_caption`, `max_caption_len`, `cfg_scale`, and the `joint` guidance mode) are rejected with an error that names the replacement.
 
 Dynamic LoRA loading is per runtime process. The first request for an adapter loads it into memory; later requests for the same adapter reuse the cached adapter. To run the base model after an adapter has been loaded, omit `lora_adapter` or set it to `null`, `"none"`, or `"base"`.
+
+### `POST /v1/audio/speech/duration`
+
+Returns the length that the same request to `/v1/audio/speech` would generate, without
+generating it. The body is the same as for `/v1/audio/speech` (`response_format` and
+`stream_format` are ignored). Only the Duration Predictor of the model runs, so the answer
+comes quickly; use it to fit a text to a wanted length before synthesizing.
+
+```bash
+curl http://localhost:8088/v1/audio/speech/duration \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "irodori-tts",
+    "input": "[calm, measured narration]本日は、ご来店いただき、ありがとうございます。",
+    "voice": "sample",
+    "irodori": {"style_caption": "落ち着いた店内アナウンス。"}
+  }'
+```
+
+```json
+{
+  "object": "audio.speech.duration",
+  "seconds": 5.52,
+  "chunks": [
+    {"text": "[calm, measured narration]本日は、ご来店いただき、ありがとうございます。", "seconds": 5.52}
+  ]
+}
+```
+
+`seconds` is the total and `chunks` lists the pieces the text is split into for synthesis
+(see [Long Text Chunking](#long-text-chunking)), each with its own prediction. The
+prediction follows the text, the captions, the reference voice, `speed` and
+`irodori.duration_scale`. For a continuation it is the length of the new part. The
+synthesized audio can be slightly shorter when its trailing silence is trimmed.
 
 ### Voice Management
 
